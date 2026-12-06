@@ -335,9 +335,19 @@ curl -sS --max-time 4 http://127.0.0.1:%d/telemetry
 
 	if *localPort > 0 {
 		linkID := fmt.Sprintf("%s/%s", *jetson, *linkName)
-		fmt.Printf("[dialtone-robot] importing %s -> 127.0.0.1:%d...\n", linkID, *localPort)
+		localAddr := fmt.Sprintf("127.0.0.1:%d", *localPort)
+		fmt.Printf("[dialtone-robot] importing %s -> %s...\n", linkID, localAddr)
+		// Close any existing import currently bound to the same local TCP port (e.g. stale legacy links).
+		if listOut, err := runLocal(5*time.Second, dialtoneBin(), "link", "list"); err == nil {
+			for _, line := range strings.Split(listOut, "\n") {
+				fields := strings.Fields(line)
+				if len(fields) >= 4 && fields[0] == "import" && strings.Contains(line, localAddr) {
+					_, _ = runLocal(5*time.Second, dialtoneBin(), "link", "close", fields[1])
+				}
+			}
+		}
 		_, _ = runLocal(5*time.Second, dialtoneBin(), "link", "close", linkID)
-		impOut, err := runLocal(10*time.Second, dialtoneBin(), "link", "import", linkID, "--tcp", fmt.Sprintf("127.0.0.1:%d", *localPort))
+		impOut, err := runLocal(10*time.Second, dialtoneBin(), "link", "import", linkID, "--tcp", localAddr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error importing link %s: %v (%s)\n", linkID, err, strings.TrimSpace(impOut))
 			return 1
