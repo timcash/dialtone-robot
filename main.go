@@ -243,7 +243,7 @@ sudo pkill -f "revpi_ecat_rt|mhs_revpi_host|robot-revpi" 2>/dev/null || true
 sudo systemctl stop rosie-rt-control.service rosie-rt-core.service 2>/dev/null || true
 sleep 1
 sudo install -m 0755 "$HOME/.dialtone/robot/robot-revpi" /usr/local/bin/robot-revpi
-sudo nohup /usr/local/bin/robot-revpi %s > /tmp/robot-revpi.log 2>&1 < /dev/null &
+sudo setsid /usr/local/bin/robot-revpi %s > /tmp/robot-revpi.log 2>&1 < /dev/null &
 sleep 1.5
 curl -sS --max-time 3 http://127.0.0.1:%d/health
 `, shellQuote(blob.TicketURI), blob.Blake3Hash, revpiFlags, *revpiPort)
@@ -275,7 +275,7 @@ sudo rm -f /dev/shm/hframe_bench /dev/shm/r0005_arm 2>/dev/null || true
 sleep 1
 sudo install -m 0755 /tmp/robot-revpi /usr/local/bin/robot-revpi
 rm -f /tmp/robot-revpi
-sudo nohup /usr/local/bin/robot-revpi %s > /tmp/robot-revpi.log 2>&1 < /dev/null &
+sudo setsid /usr/local/bin/robot-revpi %s > /tmp/robot-revpi.log 2>&1 < /dev/null &
 sleep 2
 curl -sS --max-time 3 http://127.0.0.1:%d/health
 `, revpiFlags, *revpiPort)
@@ -283,7 +283,8 @@ curl -sS --max-time 3 http://127.0.0.1:%d/health
 		revpiPushBlock = fmt.Sprintf(`
 echo "[jetson] pushing 67KB robot-revpi to %s..."
 ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 %s 'cat > /tmp/robot-revpi' < "$HOME/.dialtone/robot/robot-revpi"
-ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 %s 'echo %s | base64 -d | bash'
+ssh -n -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 %s 'echo %s | base64 -d | bash'
+echo ""
 `, *revpi, shellQuote(sshTarget), shellQuote(sshTarget), innerB64)
 	}
 
@@ -300,10 +301,11 @@ pkill -f "[m]hs_fleet_gateway|[m]hs_camera_driver|[m]hs_revpi_dio|[n]ats-server|
 sleep 1
 %s
 echo "[jetson] starting standalone 18KB C robot-jetson gateway on 127.0.0.1:%d..."
-nohup "$HOME/.dialtone/robot/robot-jetson" --port %d --revpi-host %s --revpi-port %d %s > /tmp/robot-jetson.log 2>&1 < /dev/null &
+setsid "$HOME/.dialtone/robot/robot-jetson" --port %d --revpi-host %s --revpi-port %d %s > /tmp/robot-jetson.log 2>&1 < /dev/null &
 sleep 1.5
 
 echo "[jetson] exporting %s over Dialtone metal..."
+"$DT" link close mhs-gw 2>/dev/null || true
 "$DT" link close %s 2>/dev/null || true
 "$DT" link export %s --tcp 127.0.0.1:%d >/dev/null
 curl -sS --max-time 3 http://127.0.0.1:%d/health
@@ -443,7 +445,7 @@ func cmdStop(args []string) int {
 pkill -f "[r]obot-jetson" 2>/dev/null || true
 `
 	if *revpi != "" {
-		script += fmt.Sprintf("ssh -o BatchMode=yes -o ConnectTimeout=5 %s 'sudo pkill -f \"[r]obot-revpi\" 2>/dev/null || true'\n",
+		script += fmt.Sprintf("ssh -n -o BatchMode=yes -o ConnectTimeout=5 %s 'sudo pkill -f \"[r]obot-revpi\" 2>/dev/null || true'\n",
 			shellQuote(fmt.Sprintf("%s@%s", *revpiUser, *revpi)))
 	}
 	out, err := execMetalBash(*jetson, script, 20*time.Second)
