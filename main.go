@@ -243,10 +243,14 @@ sudo pkill -f "revpi_ecat_rt|mhs_revpi_host|robot-revpi" 2>/dev/null || true
 sudo systemctl stop rosie-rt-control.service rosie-rt-core.service 2>/dev/null || true
 sleep 1
 sudo install -m 0755 "$HOME/.dialtone/robot/robot-revpi" /usr/local/bin/robot-revpi
+if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+  sudo firewall-cmd --add-port=%d/tcp >/dev/null 2>&1 || true
+  sudo firewall-cmd --permanent --add-port=%d/tcp >/dev/null 2>&1 || true
+fi
 sudo setsid /usr/local/bin/robot-revpi %s > /tmp/robot-revpi.log 2>&1 < /dev/null &
 sleep 1.5
 curl -sS --max-time 3 http://127.0.0.1:%d/health
-`, shellQuote(blob.TicketURI), blob.Blake3Hash, revpiFlags, *revpiPort)
+`, shellQuote(blob.TicketURI), blob.Blake3Hash, *revpiPort, *revpiPort, revpiFlags, *revpiPort)
 		out, err := execMetalBash(*revpiNode, revpiScript, 45*time.Second)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error deploying to revpi peer %s: %v\n%s\n", *revpiNode, err, out)
@@ -275,10 +279,14 @@ sudo rm -f /dev/shm/hframe_bench /dev/shm/r0005_arm 2>/dev/null || true
 sleep 1
 sudo install -m 0755 /tmp/robot-revpi /usr/local/bin/robot-revpi
 rm -f /tmp/robot-revpi
+if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+  sudo firewall-cmd --add-port=%d/tcp >/dev/null 2>&1 || true
+  sudo firewall-cmd --permanent --add-port=%d/tcp >/dev/null 2>&1 || true
+fi
 sudo setsid /usr/local/bin/robot-revpi %s > /tmp/robot-revpi.log 2>&1 < /dev/null &
 sleep 2
 curl -sS --max-time 3 http://127.0.0.1:%d/health
-`, revpiFlags, *revpiPort)
+`, *revpiPort, *revpiPort, revpiFlags, *revpiPort)
 		innerB64 := base64.StdEncoding.EncodeToString([]byte(innerRevpiScript))
 		revpiPushBlock = fmt.Sprintf(`
 echo "[jetson] pushing 67KB robot-revpi to %s..."
