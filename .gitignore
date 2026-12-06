@@ -1,0 +1,4 @@
+dist/
+*.tar
+*.tar.gz
+.DS_Store
