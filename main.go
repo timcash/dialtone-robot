@@ -356,36 +356,54 @@ curl -sS --max-time 4 http://127.0.0.1:%d/telemetry
 func verifyLocalGateway(port int, checkCamera bool) error {
 	cli := &http.Client{Timeout: 4 * time.Second}
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
-	resp, err := cli.Get(base + "/telemetry")
-	if err != nil {
-		return fmt.Errorf("GET /telemetry: %w", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("GET /telemetry status %d: %s", resp.StatusCode, string(body))
-	}
 	var tel map[string]any
-	if err := json.Unmarshal(body, &tel); err != nil {
-		return fmt.Errorf("parse telemetry: %w", err)
-	}
-	if ok, _ := tel["ok"].(bool); !ok {
-		return fmt.Errorf("telemetry ok=false: %s", string(body))
+	deadline := time.Now().Add(22 * time.Second)
+	for {
+		resp, err := cli.Get(base + "/telemetry")
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == 200 && json.Unmarshal(body, &tel) == nil {
+				if ok, _ := tel["ok"].(bool); ok {
+					wkc, _ := tel["working_counter"].(float64)
+					exp, _ := tel["expected_wkc"].(float64)
+					if exp <= 0 || wkc >= exp {
+						break
+					}
+					if time.Now().After(deadline) {
+						break
+					}
+					fmt.Printf("[dialtone-robot] waiting for EtherCAT OP ramp (wkc=%.0f/%.0f)...\n", wkc, exp)
+				}
+			}
+		} else if time.Now().After(deadline) {
+			return fmt.Errorf("GET /telemetry: %w", err)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("GET /telemetry timed out waiting for ok=true")
+		}
+		time.Sleep(1500 * time.Millisecond)
 	}
 	fmt.Printf("[dialtone-robot] VERIFIED TELEMETRY: transport=%v host=%v wkc=%v/%v faults=%v op=%v\n",
 		tel["transport"], tel["host"], tel["working_counter"], tel["expected_wkc"], tel["fault_count"], tel["all_op_enabled"])
 
 	if checkCamera {
-		cresp, err := cli.Get(base + "/camera")
-		if err != nil {
-			return fmt.Errorf("GET /camera: %w", err)
+		camDeadline := time.Now().Add(8 * time.Second)
+		for {
+			cresp, err := cli.Get(base + "/camera")
+			if err == nil {
+				jpg, _ := io.ReadAll(cresp.Body)
+				cresp.Body.Close()
+				if cresp.StatusCode == 200 && len(jpg) >= 1024 && jpg[0] == 0xFF && jpg[1] == 0xD8 {
+					fmt.Printf("[dialtone-robot] VERIFIED CAMERA: %d bytes JPEG (%s)\n", len(jpg), cresp.Header.Get("X-Robot-Camera-Size"))
+					break
+				}
+			}
+			if time.Now().After(camDeadline) {
+				return fmt.Errorf("GET /camera did not return a valid JPEG within timeout")
+			}
+			time.Sleep(600 * time.Millisecond)
 		}
-		defer cresp.Body.Close()
-		jpg, _ := io.ReadAll(cresp.Body)
-		if cresp.StatusCode != 200 || len(jpg) < 1024 || jpg[0] != 0xFF || jpg[1] != 0xD8 {
-			return fmt.Errorf("GET /camera invalid JPEG (status=%d bytes=%d)", cresp.StatusCode, len(jpg))
-		}
-		fmt.Printf("[dialtone-robot] VERIFIED CAMERA: %d bytes JPEG (%s)\n", len(jpg), cresp.Header.Get("X-Robot-Camera-Size"))
 	}
 	return nil
 }
