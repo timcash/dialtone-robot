@@ -267,24 +267,24 @@ curl -sS --max-time 3 http://127.0.0.1:%d/health
 
 	var revpiPushBlock string
 	if *revpiNode == "" && *revpi != "" {
-		scpTarget := fmt.Sprintf("%s@%s:/tmp/robot-revpi", *revpiUser, formatScpHost(*revpi))
 		sshTarget := fmt.Sprintf("%s@%s", *revpiUser, *revpi)
+		innerRevpiScript := fmt.Sprintf(`set -e
+sudo pkill -f "[r]evpi_ecat_rt|[m]hs_revpi_host|[r]obot-revpi" 2>/dev/null || true
+sudo systemctl stop rosie-rt-control.service rosie-rt-core.service 2>/dev/null || true
+sudo rm -f /dev/shm/hframe_bench /dev/shm/r0005_arm 2>/dev/null || true
+sleep 1
+sudo install -m 0755 /tmp/robot-revpi /usr/local/bin/robot-revpi
+rm -f /tmp/robot-revpi
+sudo nohup /usr/local/bin/robot-revpi %s > /tmp/robot-revpi.log 2>&1 < /dev/null &
+sleep 2
+curl -sS --max-time 3 http://127.0.0.1:%d/health
+`, revpiFlags, *revpiPort)
+		innerB64 := base64.StdEncoding.EncodeToString([]byte(innerRevpiScript))
 		revpiPushBlock = fmt.Sprintf(`
 echo "[jetson] pushing 67KB robot-revpi to %s..."
-scp -q -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 "$HOME/.dialtone/robot/robot-revpi" %s
-ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 %s '
-  set -e
-  sudo pkill -f "[r]evpi_ecat_rt|[m]hs_revpi_host|[r]obot-revpi" 2>/dev/null || true
-  sudo systemctl stop rosie-rt-control.service rosie-rt-core.service 2>/dev/null || true
-  sudo rm -f /dev/shm/hframe_bench /dev/shm/r0005_arm 2>/dev/null || true
-  sleep 1
-  sudo install -m 0755 /tmp/robot-revpi /usr/local/bin/robot-revpi
-  rm -f /tmp/robot-revpi
-  sudo nohup /usr/local/bin/robot-revpi %s > /tmp/robot-revpi.log 2>&1 < /dev/null &
-  sleep 2
-  curl -sS --max-time 3 http://127.0.0.1:%d/health
-'
-`, *revpi, shellQuote(scpTarget), shellQuote(sshTarget), revpiFlags, *revpiPort)
+ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 %s 'cat > /tmp/robot-revpi' < "$HOME/.dialtone/robot/robot-revpi"
+ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 %s 'echo %s | base64 -d | bash'
+`, *revpi, shellQuote(sshTarget), shellQuote(sshTarget), innerB64)
 	}
 
 	jetsonScript := fmt.Sprintf(`set -e
