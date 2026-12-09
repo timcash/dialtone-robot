@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -176,5 +177,51 @@ func TestCompiledBinarySmoke(t *testing.T) {
 	}
 	if !smokeRep.OK || smokeRep.Plugin != "robot" || smokeRep.Summary.Pass != 3 || smokeRep.Summary.Skip != 1 {
 		t.Fatalf("unexpected smoke report: %+v", smokeRep)
+	}
+}
+
+func TestCRuntimeUnitTests(t *testing.T) {
+	root, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("findRepoRoot: %v", err)
+	}
+	cc, ccArgs, ok := findCCompiler()
+	if !ok {
+		t.Skip("no C compiler (cc/clang/gcc/zig) installed on host")
+	}
+	outBin := filepath.Join(t.TempDir(), "robot_test")
+	args := append(append([]string{}, ccArgs...), "-O2", "-Wall", "-Wextra", filepath.Join("c", "robot_test.c"), "-lm", "-o", outBin)
+	compile := exec.Command(cc, args...)
+	compile.Dir = root
+	if out, err := compile.CombinedOutput(); err != nil {
+		t.Fatalf("compile c/robot_test.c with %s failed: %v\n%s", cc, err, string(out))
+	}
+	run := exec.Command(outBin)
+	out, err := run.CombinedOutput()
+	if err != nil {
+		t.Fatalf("c/robot_test.c execution failed: %v\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "PASS: robot_test.c") {
+		t.Fatalf("unexpected C unit test output: %s", string(out))
+	}
+}
+
+func TestCJetsonSyntaxCheck(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux V4L2 header <linux/videodev2.h> required to syntax-check c/robot_jetson.c")
+	}
+	root, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("findRepoRoot: %v", err)
+	}
+	cc, ccArgs, ok := findCCompiler()
+	if !ok {
+		t.Skip("no C compiler installed on host")
+	}
+	args := append(append([]string{}, ccArgs...), "-fsyntax-only", "-Wall", "-Wextra", filepath.Join("c", "robot_jetson.c"))
+	cmd := exec.Command(cc, args...)
+	cmd.Dir = root
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%s syntax check on c/robot_jetson.c failed: %v\n%s", cc, err, string(out))
 	}
 }

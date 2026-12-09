@@ -219,8 +219,31 @@ func runRepoLint(stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "go vet failed: %v\n", err)
 		return 1
 	}
+	if cc, ccArgs, ok := findCCompiler(); ok {
+		args := append(append([]string{}, ccArgs...), "-fsyntax-only", "-Wall", "-Wextra", filepath.Join("c", "robot_test.c"))
+		cchk := exec.Command(cc, args...)
+		cchk.Dir = root
+		cchk.Stdout = stdout
+		cchk.Stderr = stderr
+		if err := cchk.Run(); err != nil {
+			_, _ = fmt.Fprintf(stderr, "C lint (%s c/robot_test.c) failed: %v\n", cc, err)
+			return 1
+		}
+	}
 	_, _ = fmt.Fprintln(stdout, "lint passed")
 	return 0
+}
+
+func findCCompiler() (string, []string, bool) {
+	for _, cand := range []string{"cc", "clang", "gcc"} {
+		if p, err := exec.LookPath(cand); err == nil {
+			return p, nil, true
+		}
+	}
+	if zig, err := exec.LookPath("zig"); err == nil {
+		return zig, []string{"cc"}, true
+	}
+	return "", nil, false
 }
 
 func runRepoBuild(args []string, stdout, stderr io.Writer) int {
