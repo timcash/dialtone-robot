@@ -74,7 +74,7 @@ dialtone robot test --offline --json --runs 3
 dialtone robot doctor --json
 dialtone robot auth status --json
 
-# Mode A repo Go tests and dev commands:
+# Mode A repo Go-managed tests (compiles and executes c/robot_test.c + Go contract tests) and dev commands:
 ./robot.sh test
 ./robot.sh lint
 ./robot.sh format
