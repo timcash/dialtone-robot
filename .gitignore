@@ -1,4 +1,7 @@
 dist/
+logs/
+bin/
+*.exe
 *.tar
 *.tar.gz
 .DS_Store
