@@ -3,7 +3,7 @@
 main() {
     set -eu
     install_dir=${DIALTONE_ROBOT_INSTALL_DIR:-"$HOME/.local/bin"}
-    repo=${DIALTONE_ROBOT_REPO:-"timcash/dialtone-robot"}
+    release_base=${DIALTONE_ROBOT_RELEASE_BASE_URL:-"https://dialtone.earth/releases/dialtone-robot"}
     version=${DIALTONE_ROBOT_VERSION:-""}
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -18,14 +18,14 @@ main() {
     os=$(uname -s | tr '[:upper:]' '[:lower:]')
     arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
     asset="dialtone-robot-${os}-${arch}"
-    base="https://github.com/${repo}/releases/latest/download"
+    base="${release_base%/}/latest/download"
     if [ -n "$version" ]; then
-        base="https://github.com/${repo}/releases/download/${version}"
+        base="${release_base%/}/download/${version}"
     fi
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' 0
-    curl -fsSL "${base}/${asset}" -o "$tmp/${asset}"
-    curl -fsSL "${base}/${asset}.sha256" -o "$tmp/${asset}.sha256"
+    curl -fsSL -A "dialtone-installer/1.0" "${base}/${asset}" -o "$tmp/${asset}"
+    curl -fsSL -A "dialtone-installer/1.0" "${base}/${asset}.sha256" -o "$tmp/${asset}.sha256"
     (cd "$tmp" && (sha256sum -c "${asset}.sha256" 2>/dev/null || shasum -a 256 -c "${asset}.sha256"))
     mkdir -p "$install_dir"
     chmod +x "$tmp/${asset}"

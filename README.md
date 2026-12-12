@@ -14,20 +14,20 @@ All that a blank Jetson needs is `dialtone` joined to `metal`. The plugin binary
 Linux / macOS (`install.sh`):
 
 ```sh
-sh -c 's=$(curl -fsSL https://raw.githubusercontent.com/timcash/dialtone-robot/main/install.sh) && eval "$s"'
+curl -fsSL https://dialtone.earth/releases/dialtone-robot/install.sh | sh
 ```
 
 Windows PowerShell (`install.ps1`):
 
 ```powershell
-$s = curl.exe -fsSL https://raw.githubusercontent.com/timcash/dialtone-robot/main/install.ps1 | Out-String; if ($LASTEXITCODE) { throw 'install.ps1 download failed' }; iex $s
+irm https://dialtone.earth/releases/dialtone-robot/install.ps1 | iex
 ```
 
-Install as a Dialtone plugin or hot-install from a local checkout:
+Install as a Dialtone plugin from `https://dialtone.earth/api/plugins` or hot-install from a local checkout:
 
 ```sh
-# From GitHub release or metal peers:
-dialtone install robot --repo timcash/dialtone-robot
+# From dialtone.earth registry or metal peers:
+dialtone plugin install robot
 dialtone plugin share robot
 
 # Build and hot-install locally from this repo:
