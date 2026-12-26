@@ -1,7 +1,7 @@
 /*
  * robot_revpi.c — Minimal standalone real-time EtherCAT controller for RevPi.
  *
- * Zero MHS, zero Python, zero NATS, zero shared-memory SDK.
+ * Zero legacy daemons, zero Python, zero NATS, zero shared-memory SDK.
  * Links only against IgH EtherCAT (libethercat.a) + libc/libm/libpthread.
  *
  * Runs a 250 Hz PREEMPT_RT CiA-402 CSP cyclic loop for 6 or 9 AS715N servo

@@ -1,7 +1,7 @@
 /*
  * robot_jetson.c — Minimal standalone Jetson camera + RevPi gateway in pure C.
  *
- * Zero MHS, zero Python, zero NATS, zero OpenCV, zero FFmpeg, zero external libs!
+ * Zero legacy daemons, zero Python, zero NATS, zero OpenCV, zero FFmpeg, zero external libs!
  * Links ONLY against standard libc + libpthread (-lpthread).
  *
  * 1. Captures hardware MJPEG frames directly from /dev/video0 via Linux V4L2

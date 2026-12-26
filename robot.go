@@ -316,7 +316,7 @@ mkdir -p "$HOME/.dialtone/robot"
 tar -xf "$HOME/.dialtone/blobs/data/%s.data" -C "$HOME/.dialtone/robot"
 chmod +x "$HOME/.dialtone/robot/robot-jetson" "$HOME/.dialtone/robot/robot-revpi"
 
-echo "[jetson] stopping any legacy MHS/NATS/Python processes and prior robot-jetson..."
+echo "[jetson] stopping any legacy NATS/Python/gateway processes and prior robot-jetson..."
 pkill -f "[m]hs_fleet_gateway|[m]hs_camera_driver|[m]hs_revpi_dio|[n]ats-server|[r]obot-jetson" 2>/dev/null || true
 sleep 1
 %s
@@ -371,7 +371,7 @@ curl -sS --max-time 4 http://127.0.0.1:%d/telemetry
 		}
 	}
 
-	_, _ = fmt.Fprintf(stdout, "[dialtone-robot] DEPLOY COMPLETE (%s -> %s, zero MHS, pure C)\n", *jetson, revpiHostForJetson)
+	_, _ = fmt.Fprintf(stdout, "[dialtone-robot] DEPLOY COMPLETE (%s -> %s, pure C, zero external deps)\n", *jetson, revpiHostForJetson)
 	return 0
 }
 

@@ -34,7 +34,7 @@ var (
 const usageText = `usage: dialtone robot <command> [flags]
 
 Minimal pure-C robot deployer and controller plugin for Dialtone metal.
-Zero MHS, zero Python, zero NATS, zero OpenCV. Embeds 18KB robot-jetson + 67KB robot-revpi.
+Zero legacy daemons, zero Python, zero NATS, zero OpenCV. Embeds 18KB robot-jetson + 67KB robot-revpi.
 
 Robot and plugin commands (work anywhere after install, zero Go toolchain required):
   deploy --jetson <node> --revpi <addr> [flags]

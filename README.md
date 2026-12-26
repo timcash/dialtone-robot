@@ -1,6 +1,6 @@
 # dialtone-robot
 
-Minimal, zero-dependency Dialtone plugin for deploying and controlling any **Jetson + RevPi** robot cell over the Dialtone `metal` channel, with **zero MHS, zero Python, zero NATS, zero OpenCV, and zero FFmpeg**.
+Minimal, zero-dependency Dialtone plugin for deploying and controlling any **Jetson + RevPi** robot cell over the Dialtone `metal` channel, with **zero legacy daemons, zero Python, zero NATS, zero OpenCV, and zero FFmpeg**.
 
 All that a blank Jetson needs is `dialtone` joined to `metal`. The plugin binary embeds two tiny prebuilt ARM64 C daemons:
 
