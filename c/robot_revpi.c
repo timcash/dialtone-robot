@@ -1,13 +1,14 @@
 /*
- * robot_revpi.c — Minimal standalone real-time EtherCAT controller for RevPi.
+ * robot_revpi.c - Minimal standalone real-time EtherCAT controller for RevPi.
  *
  * Zero legacy daemons, zero Python, zero NATS, zero shared-memory SDK.
  * Links only against IgH EtherCAT (libethercat.a) + libc/libm/libpthread.
  *
- * Runs a 250 Hz PREEMPT_RT CiA-402 CSP cyclic loop for 6 or 9 AS715N servo
- * drives with built-in position limits, velocity/accel slewing, following-error
- * watchdog, safe zero-jump arming, fault reset, E-stop, HM35 homing, and a
- * tiny dual-stack HTTP/1.1 JSON control server on TCP :9721.
+ * Runs a 250 Hz / 1 kHz PREEMPT_RT CiA-402 CSP cyclic loop for 6 or 9 AS715N
+ * servo drives with built-in position limits, velocity/accel slewing,
+ * following-error watchdog, per-axis hard torque ceiling watchdog, safe
+ * zero-jump arming, fault reset, E-stop, HM35 homing, and a tiny dual-stack
+ * HTTP/1.1 JSON control server on TCP :9721.
  *
  * Build on RevPi (static libethercat.a):
  *   gcc -O2 -Wall -Wextra -o robot-revpi c/robot_revpi.c /usr/local/lib/libethercat.a -lm -lpthread
@@ -65,6 +66,16 @@ static const uint16_t k_r0005_inertia_c00_06[6] = { 442, 800, 337, 550, 35, 227 
 #define FERR_LAG_S          0.05
 #define FERR_TRIP_MS        100.0
 
+#define TORQUE_TRIP_TICKS_DEFAULT 5
+#define TORQUE_LIMIT_MIN_PERMILLE 100
+#define TORQUE_LIMIT_MAX_PERMILLE 3000
+
+/* Per-axis hard torque ceiling in CiA-402 0x6077 permille of rated torque. */
+static int g_max_torque_permille[MAX_AXES] = {
+    1200, 1200, 1200, 1000, 900, 900, 1200, 1200, 1200
+};
+static int g_torque_trip_ticks = TORQUE_TRIP_TICKS_DEFAULT;
+
 static int g_num_axes = 9;
 static int g_control_axes = 6;
 static bool g_read_only = false;
@@ -99,6 +110,7 @@ typedef struct {
     double   goal_pos;
     int      fault_reset_ticks;
     int      ferr_over_ticks;
+    int      torque_over_ticks;
     int      hm35_state;
     int      hm35_ticks;
     bool     synced;
@@ -109,11 +121,14 @@ typedef struct {
     bool         enable_req;
     bool         estop_active;
     bool         fault_reset_req;
+    bool         clear_faults_req;
     bool         hm35_req;
     double       vel_scale;
     double       max_vel_cap_rad_s;
     double       goal_rad[MAX_AXES];
     bool         goal_valid[MAX_AXES];
+    int          max_torque_permille[MAX_AXES];
+    int          torque_trip_ticks;
     /* Telemetry snapshot written by RT loop */
     axis_rt_t    snap[MAX_AXES];
     uint64_t     cycles;
@@ -127,6 +142,9 @@ typedef struct {
     unsigned int hm35_done_mask;
     unsigned int hm35_err_mask;
     unsigned int ferr_trip_mask;
+    unsigned int torque_fault_mask;
+    int          torque_trip_axis;
+    int          torque_trip_permille;
 } shared_t;
 
 static volatile sig_atomic_t g_stop = 0;
@@ -140,6 +158,78 @@ static inline double rad_to_counts(int ax, double rad) {
 
 static inline double counts_to_rad(int ax, double counts) {
     return g_sign[ax] * (counts / ((MOTOR_CPR * g_gear_ratio[ax]) / TWO_PI));
+}
+
+static int clamp_torque_limit(int v) {
+    if (v < TORQUE_LIMIT_MIN_PERMILLE) return TORQUE_LIMIT_MIN_PERMILLE;
+    if (v > TORQUE_LIMIT_MAX_PERMILLE) return TORQUE_LIMIT_MAX_PERMILLE;
+    return v;
+}
+
+static bool torque_watchdog_step(
+    int axis,
+    int16_t actual_torque,
+    int max_torque_permille,
+    int trip_ticks,
+    int *over_ticks,
+    unsigned int *fault_mask,
+    int *trip_axis,
+    int *trip_permille)
+{
+    if (trip_ticks < 1) trip_ticks = 1;
+    max_torque_permille = clamp_torque_limit(max_torque_permille);
+    int trq = (int)actual_torque;
+    int abs_trq = (trq < 0) ? -trq : trq;
+    if (abs_trq > max_torque_permille) {
+        (*over_ticks)++;
+        if (*over_ticks >= trip_ticks) {
+            bool newly_tripped = ((*fault_mask & (1U << axis)) == 0);
+            *fault_mask |= (1U << axis);
+            if (*trip_axis == 0) {
+                *trip_axis = axis + 1;
+                *trip_permille = trq;
+            }
+            return newly_tripped;
+        }
+    } else {
+        *over_ticks = 0;
+    }
+    return false;
+}
+
+static void parse_max_torque_env_str(const char *raw, int out[MAX_AXES]) {
+    if (!raw || !*raw) return;
+    int parsed[MAX_AXES];
+    int cnt = 0;
+    const char *p = raw;
+    while (*p && cnt < MAX_AXES) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p) break;
+        char *end = NULL;
+        long val = strtol(p, &end, 10);
+        if (end == p) break;
+        parsed[cnt++] = clamp_torque_limit((int)val);
+        p = end;
+    }
+    if (cnt == 1) {
+        for (int i = 0; i < MAX_AXES; i++) out[i] = parsed[0];
+    } else if (cnt > 1) {
+        for (int i = 0; i < cnt; i++) out[i] = parsed[i];
+    }
+}
+
+static void load_torque_watchdog_env(void) {
+    const char *env_max = getenv("DIALTONE_ROBOT_MAX_TORQUE_PERMILLE");
+    if (env_max && *env_max) {
+        parse_max_torque_env_str(env_max, g_max_torque_permille);
+    }
+    const char *env_ticks = getenv("DIALTONE_ROBOT_TORQUE_TRIP_TICKS");
+    if (env_ticks && *env_ticks) {
+        int ticks = atoi(env_ticks);
+        if (ticks < 1) ticks = 1;
+        if (ticks > 1000) ticks = 1000;
+        g_torque_trip_ticks = ticks;
+    }
 }
 
 static uint64_t mono_ns(void) {
@@ -259,6 +349,11 @@ static int build_telemetry_json(char *buf, size_t cap) {
     unsigned int hm35_done = g_sh.hm35_done_mask;
     unsigned int hm35_err = g_sh.hm35_err_mask;
     unsigned int ferr_mask = g_sh.ferr_trip_mask;
+    unsigned int trq_mask = g_sh.torque_fault_mask;
+    int trq_axis = g_sh.torque_trip_axis;
+    int trq_permille = g_sh.torque_trip_permille;
+    int max_trq[MAX_AXES];
+    memcpy(max_trq, g_sh.max_torque_permille, sizeof(max_trq));
     pthread_mutex_unlock(&g_sh.lock);
 
     const char *al_s = al_state_str(al, all_op);
@@ -269,14 +364,20 @@ static int build_telemetry_json(char *buf, size_t cap) {
         "\"read_only\":%s,\"cycles\":%llu,\"working_counter\":%u,\"al_states\":%u,"
         "\"all_op_enabled\":%s,\"drives_enabled\":%s,\"estop_active\":%s,\"fault_count\":%d,"
         "\"hm35_active\":%s,\"hm35_done_mask\":%u,\"hm35_err_mask\":%u,\"ferr_trip_mask\":%u,"
-        "\"vel_scale\":%.4f,\"max_vel_rad_s\":%.4f,\"actual_rad\":[",
+        "\"torque_fault_mask\":%u,\"torque_trip_axis\":%d,\"torque_trip_permille\":%d,"
+        "\"vel_scale\":%.4f,\"max_vel_rad_s\":%.4f,\"max_torque_permille\":[",
         g_host_name, g_robot_name, g_bench_name, g_num_axes, g_control_axes, g_num_axes * 3,
         g_read_only ? "true" : "false", (unsigned long long)cycles, wkc, al,
         all_op ? "true" : "false", enable_req ? "true" : "false",
         estop ? "true" : "false", faults,
         hm35_act ? "true" : "false", hm35_done, hm35_err, ferr_mask,
+        trq_mask, trq_axis, trq_permille,
         vel_scale, max_vel
     );
+    for (int i = 0; i < g_num_axes && off < (int)cap - 64; i++) {
+        off += snprintf(buf + off, cap - (size_t)off, "%s%d", i ? "," : "", max_trq[i]);
+    }
+    off += snprintf(buf + off, cap - (size_t)off, "],\"actual_rad\":[");
     for (int i = 0; i < g_num_axes && off < (int)cap - 64; i++) {
         double rad = counts_to_rad(i, (double)snap[i].actual_pos);
         off += snprintf(buf + off, cap - (size_t)off, "%s%.6f", i ? "," : "", rad);
@@ -325,6 +426,11 @@ static int handle_cmd_json(const char *body, char *resp, size_t cap) {
     if (strcmp(op, "disable") == 0) {
         pthread_mutex_lock(&g_sh.lock);
         g_sh.enable_req = false;
+        g_sh.clear_faults_req = true;
+        g_sh.ferr_trip_mask = 0;
+        g_sh.torque_fault_mask = 0;
+        g_sh.torque_trip_axis = 0;
+        g_sh.torque_trip_permille = 0;
         pthread_mutex_unlock(&g_sh.lock);
         return snprintf(resp, cap, "{\"ok\":true,\"op\":\"disable\",\"drives_enabled\":false}\n");
     }
@@ -333,11 +439,16 @@ static int handle_cmd_json(const char *body, char *resp, size_t cap) {
         return snprintf(resp, cap, "{\"ok\":false,\"error\":\"read_only mode active\"}\n");
     }
 
-    if (strcmp(op, "reset") == 0) {
+    if (strcmp(op, "reset") == 0 || strcmp(op, "clear_faults") == 0) {
         pthread_mutex_lock(&g_sh.lock);
         g_sh.estop_active = false;
         g_sh.enable_req = false;
         g_sh.fault_reset_req = true;
+        g_sh.clear_faults_req = true;
+        g_sh.ferr_trip_mask = 0;
+        g_sh.torque_fault_mask = 0;
+        g_sh.torque_trip_axis = 0;
+        g_sh.torque_trip_permille = 0;
         for (int i = 0; i < g_num_axes; i++) {
             double act = counts_to_rad(i, (double)g_sh.snap[i].actual_pos);
             if (act < g_safe_min_rad[i]) act = g_safe_min_rad[i];
@@ -346,13 +457,17 @@ static int handle_cmd_json(const char *body, char *resp, size_t cap) {
             g_sh.goal_valid[i] = false;
         }
         pthread_mutex_unlock(&g_sh.lock);
-        return snprintf(resp, cap, "{\"ok\":true,\"op\":\"reset\"}\n");
+        return snprintf(resp, cap, "{\"ok\":true,\"op\":\"%s\"}\n", op);
     }
     if (strcmp(op, "enable") == 0) {
         pthread_mutex_lock(&g_sh.lock);
         if (g_sh.estop_active) {
             pthread_mutex_unlock(&g_sh.lock);
             return snprintf(resp, cap, "{\"ok\":false,\"error\":\"estop active\"}\n");
+        }
+        if (g_sh.torque_fault_mask != 0) {
+            pthread_mutex_unlock(&g_sh.lock);
+            return snprintf(resp, cap, "{\"ok\":false,\"error\":\"torque fault active; send clear_faults or disable first\"}\n");
         }
         /* Seed every target to current actual encoder position -> zero jump on arm! */
         for (int i = 0; i < g_num_axes; i++) {
@@ -369,6 +484,8 @@ static int handle_cmd_json(const char *body, char *resp, size_t cap) {
     }
     if (strcmp(op, "limits") == 0) {
         double v;
+        double trq_arr[MAX_AXES];
+        int trq_n = json_get_double_array(body, "max_torque_permille", trq_arr, MAX_AXES);
         pthread_mutex_lock(&g_sh.lock);
         if (json_get_double(body, "vel_scale", &v)) {
             if (v < 0.02) v = 0.02;
@@ -380,9 +497,26 @@ static int handle_cmd_json(const char *body, char *resp, size_t cap) {
             if (v > 0.35) v = 0.35;
             g_sh.max_vel_cap_rad_s = v;
         }
+        if (trq_n > 0) {
+            for (int i = 0; i < trq_n; i++) {
+                g_sh.max_torque_permille[i] = clamp_torque_limit((int)llround(trq_arr[i]));
+            }
+        } else if (json_get_double(body, "max_torque_permille", &v)) {
+            int lim = clamp_torque_limit((int)llround(v));
+            for (int i = 0; i < MAX_AXES; i++) g_sh.max_torque_permille[i] = lim;
+        }
+        if (json_get_double(body, "torque_trip_ticks", &v)) {
+            int ticks = (int)llround(v);
+            if (ticks < 1) ticks = 1;
+            if (ticks > 1000) ticks = 1000;
+            g_sh.torque_trip_ticks = ticks;
+        }
         double vs = g_sh.vel_scale, mv = g_sh.max_vel_cap_rad_s;
+        int tt = g_sh.torque_trip_ticks;
         pthread_mutex_unlock(&g_sh.lock);
-        return snprintf(resp, cap, "{\"ok\":true,\"op\":\"limits\",\"vel_scale\":%.4f,\"max_vel_rad_s\":%.4f}\n", vs, mv);
+        return snprintf(resp, cap,
+            "{\"ok\":true,\"op\":\"limits\",\"vel_scale\":%.4f,\"max_vel_rad_s\":%.4f,\"torque_trip_ticks\":%d}\n",
+            vs, mv, tt);
     }
     if (strcmp(op, "move") == 0) {
         double q[MAX_AXES];
@@ -395,6 +529,10 @@ static int handle_cmd_json(const char *body, char *resp, size_t cap) {
         if (g_sh.estop_active) {
             pthread_mutex_unlock(&g_sh.lock);
             return snprintf(resp, cap, "{\"ok\":false,\"error\":\"estop active\"}\n");
+        }
+        if (g_sh.torque_fault_mask != 0) {
+            pthread_mutex_unlock(&g_sh.lock);
+            return snprintf(resp, cap, "{\"ok\":false,\"error\":\"torque fault active; send clear_faults or disable first\"}\n");
         }
         int apply_n = (n < g_control_axes) ? n : g_control_axes;
         for (int i = 0; i < apply_n; i++) {
@@ -572,10 +710,13 @@ int main(int argc, char **argv) {
 
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
+    load_torque_watchdog_env();
     memset(&g_sh, 0, sizeof(g_sh));
     pthread_mutex_init(&g_sh.lock, NULL);
     g_sh.vel_scale = 0.20;
     g_sh.max_vel_cap_rad_s = 0.20;
+    memcpy(g_sh.max_torque_permille, g_max_torque_permille, sizeof(g_sh.max_torque_permille));
+    g_sh.torque_trip_ticks = g_torque_trip_ticks;
 
     ec_master_t *master = ecrt_request_master(0);
     if (!master) { fprintf(stderr, "[robot-revpi] ecrt_request_master(0) failed\n"); return 1; }
@@ -644,6 +785,8 @@ int main(int argc, char **argv) {
     uint64_t wakeup = mono_ns() + cycle_ns;
     uint64_t cycle = 0;
     unsigned int hm35_done = 0, hm35_err = 0, ferr_mask = 0;
+    unsigned int torque_fault_mask = 0;
+    int torque_trip_axis = 0, torque_trip_permille = 0;
 
     while (!g_stop) {
         struct timespec wts = { .tv_sec = (time_t)(wakeup / 1000000000ULL), .tv_nsec = (long)(wakeup % 1000000000ULL) };
@@ -664,20 +807,31 @@ int main(int argc, char **argv) {
         bool estop = g_sh.estop_active;
         bool fault_pulse = (!g_read_only) && g_sh.fault_reset_req;
         g_sh.fault_reset_req = false;
+        bool clear_faults_pulse = g_sh.clear_faults_req;
+        g_sh.clear_faults_req = false;
         bool hm35_start = (!g_read_only) && g_sh.hm35_req;
         g_sh.hm35_req = false;
         double vel_scale = g_sh.vel_scale;
         double max_vel_cap = g_sh.max_vel_cap_rad_s;
+        int max_trq[MAX_AXES];
+        memcpy(max_trq, g_sh.max_torque_permille, sizeof(max_trq));
+        int torque_trip_ticks = g_sh.torque_trip_ticks;
         double req_rad[MAX_AXES];
         bool req_valid[MAX_AXES];
         memcpy(req_rad, g_sh.goal_rad, sizeof(req_rad));
         memcpy(req_valid, g_sh.goal_valid, sizeof(req_valid));
         pthread_mutex_unlock(&g_sh.lock);
 
-        if (!enable_req && !estop) {
+        if ((!enable_req && !estop) || clear_faults_pulse) {
             if (ferr_mask != 0) {
                 for (int i = 0; i < g_num_axes; i++) st[i].ferr_over_ticks = 0;
                 ferr_mask = 0;
+            }
+            if (torque_fault_mask != 0 || torque_trip_axis != 0) {
+                for (int i = 0; i < g_num_axes; i++) st[i].torque_over_ticks = 0;
+                torque_fault_mask = 0;
+                torque_trip_axis = 0;
+                torque_trip_permille = 0;
             }
         }
         if (hm35_start) {
@@ -721,12 +875,13 @@ int main(int argc, char **argv) {
             uint16_t cw = 0x0000;
             int8_t mode = 8;
 
-            if (g_read_only || ds.wc_state != EC_WC_COMPLETE || estop || ferr_mask != 0) {
+            if (g_read_only || ds.wc_state != EC_WC_COMPLETE || estop || ferr_mask != 0 || torque_fault_mask != 0) {
                 cw = 0x0000;
                 st[i].cmd_pos = (double)st[i].actual_pos;
                 st[i].goal_pos = (double)st[i].actual_pos;
                 st[i].cmd_vel = 0.0;
                 st[i].hm35_state = 0;
+                st[i].torque_over_ticks = 0;
             } else if (is_fault) {
                 st[i].cmd_pos = (double)st[i].actual_pos;
                 st[i].goal_pos = (double)st[i].actual_pos;
@@ -800,17 +955,28 @@ int main(int argc, char **argv) {
                         st[i].ferr_over_ticks = 0;
                     }
                 }
+                /* 1 kHz per-axis hard torque ceiling watchdog (CiA-402 0x6077 permille) */
+                if (torque_watchdog_step(
+                        i, st[i].actual_torque, max_trq[i], torque_trip_ticks,
+                        &st[i].torque_over_ticks, &torque_fault_mask,
+                        &torque_trip_axis, &torque_trip_permille)) {
+                    fprintf(stderr, "[robot-revpi] TORQUE TRIP on J%d: %d permille (limit %d, %d ticks)\n",
+                            i + 1, (int)st[i].actual_torque, max_trq[i], torque_trip_ticks);
+                }
+            } else {
+                st[i].torque_over_ticks = 0;
             }
             cw_out[i] = cw;
             mode_out[i] = mode;
         }
 
-        if (ferr_mask != 0) {
+        if (ferr_mask != 0 || torque_fault_mask != 0) {
             for (int i = 0; i < g_num_axes; i++) {
                 cw_out[i] = 0x0000;
                 st[i].cmd_pos = (double)st[i].actual_pos;
                 st[i].goal_pos = st[i].cmd_pos;
                 st[i].cmd_vel = 0.0;
+                st[i].hm35_state = 0;
             }
         }
         for (int i = 0; i < g_num_axes; i++) {
@@ -825,7 +991,7 @@ int main(int argc, char **argv) {
         ecrt_domain_queue(domain);
         ecrt_master_send(master);
 
-        if ((cycle & 3) == 0) {
+        if ((cycle & 3) == 0 || ferr_mask != 0 || torque_fault_mask != 0) {
             unsigned int pub_hm35 = hm35_done;
             if (!any_hm35 && pub_hm35 == 0 && ds.wc_state == EC_WC_COMPLETE) {
                 for (int i = 0; i < g_num_axes; i++)
@@ -844,6 +1010,9 @@ int main(int argc, char **argv) {
             g_sh.hm35_done_mask = pub_hm35;
             g_sh.hm35_err_mask = hm35_err;
             g_sh.ferr_trip_mask = ferr_mask;
+            g_sh.torque_fault_mask = torque_fault_mask;
+            g_sh.torque_trip_axis = torque_trip_axis;
+            g_sh.torque_trip_permille = torque_trip_permille;
             pthread_mutex_unlock(&g_sh.lock);
         }
     }
