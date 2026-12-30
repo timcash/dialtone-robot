@@ -108,12 +108,14 @@ typedef struct {
     double   cmd_pos;
     double   cmd_vel;
     double   goal_pos;
+    double   hold_at_enable_pos;
     int      fault_reset_ticks;
     int      ferr_over_ticks;
     int      torque_over_ticks;
     int      hm35_state;
     int      hm35_ticks;
     bool     synced;
+    bool     op_latched;
 } axis_rt_t;
 
 typedef struct {
@@ -122,9 +124,11 @@ typedef struct {
     bool         estop_active;
     bool         fault_reset_req;
     bool         clear_faults_req;
+    bool         clear_drive_faults_req;
     bool         hm35_req;
     double       vel_scale;
     double       max_vel_cap_rad_s;
+    double       hold_at_enable[MAX_AXES];
     double       goal_rad[MAX_AXES];
     bool         goal_valid[MAX_AXES];
     int          max_torque_permille[MAX_AXES];
@@ -143,6 +147,7 @@ typedef struct {
     unsigned int hm35_err_mask;
     unsigned int ferr_trip_mask;
     unsigned int torque_fault_mask;
+    unsigned int drive_fault_mask;
     int          torque_trip_axis;
     int          torque_trip_permille;
 } shared_t;
@@ -158,6 +163,60 @@ static inline double rad_to_counts(int ax, double rad) {
 
 static inline double counts_to_rad(int ax, double counts) {
     return g_sign[ax] * (counts / ((MOTOR_CPR * g_gear_ratio[ax]) / TWO_PI));
+}
+
+/*
+ * Clamp an explicit post-OP motion goal for axis `ax` given its current
+ * position `cur_rad`.
+ * - Inside [g_safe_min_rad, g_safe_max_rad]: standard clamp to [min, max].
+ * - Outside below g_safe_min_rad (e.g. J6 at -189.812 deg / -3.3128 rad):
+ *   only allow inward motion in [cur_rad, g_safe_max_rad].
+ * - Outside above g_safe_max_rad:
+ *   only allow inward motion in [g_safe_min_rad, cur_rad].
+ */
+static double clamp_goal_inward_rad(int ax, double cur_rad, double req_rad) {
+    double lo = g_safe_min_rad[ax];
+    double hi = g_safe_max_rad[ax];
+    if (cur_rad < lo) {
+        lo = cur_rad;
+    } else if (cur_rad > hi) {
+        hi = cur_rad;
+    }
+    if (req_rad < lo) return lo;
+    if (req_rad > hi) return hi;
+    return req_rad;
+}
+
+/*
+ * CiA-402 fault-state controlword step:
+ * - While enable_req is true, NEVER emit 0x0080 (no periodic auto-fault-retry).
+ *   Latch the drive fault bit and force cw = 0x0000 until explicitly disabled
+ *   and cleared.
+ * - While enable_req is false, allow only a bounded explicit fault_reset_ticks
+ *   pulse requested by reset/clear_faults.
+ */
+static uint16_t fault_controlword_step(
+    int ax,
+    bool enable_req,
+    int *fault_reset_ticks,
+    unsigned int *drive_fault_mask,
+    bool *newly_latched)
+{
+    if (newly_latched) *newly_latched = false;
+    if (enable_req) {
+        *fault_reset_ticks = 0;
+        if ((*drive_fault_mask & (1U << ax)) == 0) {
+            *drive_fault_mask |= (1U << ax);
+            if (newly_latched) *newly_latched = true;
+        }
+        return 0x0000;
+    }
+    if (*fault_reset_ticks > 0) {
+        uint16_t cw = (*fault_reset_ticks > 20) ? 0x0080 : 0x0000;
+        (*fault_reset_ticks)--;
+        return cw;
+    }
+    return 0x0000;
 }
 
 static int clamp_torque_limit(int v) {
@@ -350,6 +409,7 @@ static int build_telemetry_json(char *buf, size_t cap) {
     unsigned int hm35_err = g_sh.hm35_err_mask;
     unsigned int ferr_mask = g_sh.ferr_trip_mask;
     unsigned int trq_mask = g_sh.torque_fault_mask;
+    unsigned int drv_fault_mask = g_sh.drive_fault_mask;
     int trq_axis = g_sh.torque_trip_axis;
     int trq_permille = g_sh.torque_trip_permille;
     int max_trq[MAX_AXES];
@@ -364,14 +424,14 @@ static int build_telemetry_json(char *buf, size_t cap) {
         "\"read_only\":%s,\"cycles\":%llu,\"working_counter\":%u,\"al_states\":%u,"
         "\"all_op_enabled\":%s,\"drives_enabled\":%s,\"estop_active\":%s,\"fault_count\":%d,"
         "\"hm35_active\":%s,\"hm35_done_mask\":%u,\"hm35_err_mask\":%u,\"ferr_trip_mask\":%u,"
-        "\"torque_fault_mask\":%u,\"torque_trip_axis\":%d,\"torque_trip_permille\":%d,"
+        "\"torque_fault_mask\":%u,\"drive_fault_mask\":%u,\"torque_trip_axis\":%d,\"torque_trip_permille\":%d,"
         "\"vel_scale\":%.4f,\"max_vel_rad_s\":%.4f,\"max_torque_permille\":[",
         g_host_name, g_robot_name, g_bench_name, g_num_axes, g_control_axes, g_num_axes * 3,
         g_read_only ? "true" : "false", (unsigned long long)cycles, wkc, al,
         all_op ? "true" : "false", enable_req ? "true" : "false",
         estop ? "true" : "false", faults,
         hm35_act ? "true" : "false", hm35_done, hm35_err, ferr_mask,
-        trq_mask, trq_axis, trq_permille,
+        trq_mask, drv_fault_mask, trq_axis, trq_permille,
         vel_scale, max_vel
     );
     for (int i = 0; i < g_num_axes && off < (int)cap - 64; i++) {
@@ -413,6 +473,12 @@ static int handle_cmd_json(const char *body, char *resp, size_t cap) {
         pthread_mutex_lock(&g_sh.lock);
         g_sh.estop_active = true;
         g_sh.enable_req = false;
+        for (int i = 0; i < g_num_axes; i++) {
+            double act = counts_to_rad(i, (double)g_sh.snap[i].actual_pos);
+            g_sh.hold_at_enable[i] = act;
+            g_sh.goal_rad[i] = act;
+            g_sh.goal_valid[i] = false;
+        }
         pthread_mutex_unlock(&g_sh.lock);
         return snprintf(resp, cap, "{\"ok\":true,\"op\":\"estop\",\"estop_active\":true}\n");
     }
@@ -420,6 +486,12 @@ static int handle_cmd_json(const char *body, char *resp, size_t cap) {
         pthread_mutex_lock(&g_sh.lock);
         g_sh.estop_active = false;
         g_sh.enable_req = false;
+        for (int i = 0; i < g_num_axes; i++) {
+            double act = counts_to_rad(i, (double)g_sh.snap[i].actual_pos);
+            g_sh.hold_at_enable[i] = act;
+            g_sh.goal_rad[i] = act;
+            g_sh.goal_valid[i] = false;
+        }
         pthread_mutex_unlock(&g_sh.lock);
         return snprintf(resp, cap, "{\"ok\":true,\"op\":\"clear_estop\",\"estop_active\":false}\n");
     }
@@ -431,6 +503,12 @@ static int handle_cmd_json(const char *body, char *resp, size_t cap) {
         g_sh.torque_fault_mask = 0;
         g_sh.torque_trip_axis = 0;
         g_sh.torque_trip_permille = 0;
+        for (int i = 0; i < g_num_axes; i++) {
+            double act = counts_to_rad(i, (double)g_sh.snap[i].actual_pos);
+            g_sh.hold_at_enable[i] = act;
+            g_sh.goal_rad[i] = act;
+            g_sh.goal_valid[i] = false;
+        }
         pthread_mutex_unlock(&g_sh.lock);
         return snprintf(resp, cap, "{\"ok\":true,\"op\":\"disable\",\"drives_enabled\":false}\n");
     }
@@ -445,14 +523,16 @@ static int handle_cmd_json(const char *body, char *resp, size_t cap) {
         g_sh.enable_req = false;
         g_sh.fault_reset_req = true;
         g_sh.clear_faults_req = true;
+        g_sh.clear_drive_faults_req = true;
         g_sh.ferr_trip_mask = 0;
         g_sh.torque_fault_mask = 0;
+        g_sh.drive_fault_mask = 0;
         g_sh.torque_trip_axis = 0;
         g_sh.torque_trip_permille = 0;
         for (int i = 0; i < g_num_axes; i++) {
+            /* Never clamp actual_pos into [g_safe_min_rad, g_safe_max_rad]. */
             double act = counts_to_rad(i, (double)g_sh.snap[i].actual_pos);
-            if (act < g_safe_min_rad[i]) act = g_safe_min_rad[i];
-            if (act > g_safe_max_rad[i]) act = g_safe_max_rad[i];
+            g_sh.hold_at_enable[i] = act;
             g_sh.goal_rad[i] = act;
             g_sh.goal_valid[i] = false;
         }
@@ -469,15 +549,18 @@ static int handle_cmd_json(const char *body, char *resp, size_t cap) {
             pthread_mutex_unlock(&g_sh.lock);
             return snprintf(resp, cap, "{\"ok\":false,\"error\":\"torque fault active; send clear_faults or disable first\"}\n");
         }
-        /* Seed every target to current actual encoder position -> zero jump on arm! */
+        if (g_sh.drive_fault_mask != 0 || g_sh.fault_count > 0) {
+            pthread_mutex_unlock(&g_sh.lock);
+            return snprintf(resp, cap, "{\"ok\":false,\"error\":\"drive fault active; send disable and clear_faults first\"}\n");
+        }
+        /* Latch exact current actual encoder position without clamping and keep
+         * goal_valid = false -> zero motion on re-enable even outside soft limits. */
         for (int i = 0; i < g_num_axes; i++) {
             double act = counts_to_rad(i, (double)g_sh.snap[i].actual_pos);
-            if (act < g_safe_min_rad[i]) act = g_safe_min_rad[i];
-            if (act > g_safe_max_rad[i]) act = g_safe_max_rad[i];
+            g_sh.hold_at_enable[i] = act;
             g_sh.goal_rad[i] = act;
-            g_sh.goal_valid[i] = true;
+            g_sh.goal_valid[i] = false;
         }
-        g_sh.fault_reset_req = true;
         g_sh.enable_req = true;
         pthread_mutex_unlock(&g_sh.lock);
         return snprintf(resp, cap, "{\"ok\":true,\"op\":\"enable\",\"drives_enabled\":true}\n");
@@ -534,12 +617,18 @@ static int handle_cmd_json(const char *body, char *resp, size_t cap) {
             pthread_mutex_unlock(&g_sh.lock);
             return snprintf(resp, cap, "{\"ok\":false,\"error\":\"torque fault active; send clear_faults or disable first\"}\n");
         }
+        if (g_sh.drive_fault_mask != 0) {
+            pthread_mutex_unlock(&g_sh.lock);
+            return snprintf(resp, cap, "{\"ok\":false,\"error\":\"drive fault active; send disable and clear_faults first\"}\n");
+        }
+        if (!g_sh.enable_req || !g_sh.all_op_enabled) {
+            pthread_mutex_unlock(&g_sh.lock);
+            return snprintf(resp, cap, "{\"ok\":false,\"error\":\"drives not in OP; enable and wait for OP before move\"}\n");
+        }
         int apply_n = (n < g_control_axes) ? n : g_control_axes;
         for (int i = 0; i < apply_n; i++) {
-            double v = q[i];
-            if (v < g_safe_min_rad[i]) v = g_safe_min_rad[i];
-            if (v > g_safe_max_rad[i]) v = g_safe_max_rad[i];
-            g_sh.goal_rad[i] = v;
+            double cur_rad = counts_to_rad(i, g_sh.snap[i].cmd_pos);
+            g_sh.goal_rad[i] = clamp_goal_inward_rad(i, cur_rad, q[i]);
             g_sh.goal_valid[i] = true;
         }
         /* Axes >= g_control_axes (e.g. J7..J9 when control_axes=6) stay strictly held! */
@@ -552,11 +641,25 @@ static int handle_cmd_json(const char *body, char *resp, size_t cap) {
             pthread_mutex_unlock(&g_sh.lock);
             return snprintf(resp, cap, "{\"ok\":false,\"error\":\"estop active\"}\n");
         }
+        if (g_sh.torque_fault_mask != 0) {
+            pthread_mutex_unlock(&g_sh.lock);
+            return snprintf(resp, cap, "{\"ok\":false,\"error\":\"torque fault active; send clear_faults or disable first\"}\n");
+        }
+        if (g_sh.drive_fault_mask != 0 || g_sh.fault_count > 0) {
+            pthread_mutex_unlock(&g_sh.lock);
+            return snprintf(resp, cap, "{\"ok\":false,\"error\":\"drive fault active; send disable and clear_faults first\"}\n");
+        }
+        if (!g_sh.enable_req) {
+            pthread_mutex_unlock(&g_sh.lock);
+            return snprintf(resp, cap, "{\"ok\":false,\"error\":\"drives not enabled; send enable before home_hm35\"}\n");
+        }
         for (int i = 0; i < g_num_axes; i++) {
-            g_sh.goal_rad[i] = 0.0;
+            double act = counts_to_rad(i, (double)g_sh.snap[i].actual_pos);
+            g_sh.hold_at_enable[i] = act;
+            g_sh.goal_rad[i] = act;
             g_sh.goal_valid[i] = false;
         }
-        g_sh.enable_req = true;
+        /* Never auto-enable drives inside home_hm35. */
         g_sh.hm35_req = true;
         pthread_mutex_unlock(&g_sh.lock);
         return snprintf(resp, cap, "{\"ok\":true,\"op\":\"home_hm35\"}\n");
@@ -785,7 +888,7 @@ int main(int argc, char **argv) {
     uint64_t wakeup = mono_ns() + cycle_ns;
     uint64_t cycle = 0;
     unsigned int hm35_done = 0, hm35_err = 0, ferr_mask = 0;
-    unsigned int torque_fault_mask = 0;
+    unsigned int torque_fault_mask = 0, drive_fault_mask = 0;
     int torque_trip_axis = 0, torque_trip_permille = 0;
 
     while (!g_stop) {
@@ -809,6 +912,8 @@ int main(int argc, char **argv) {
         g_sh.fault_reset_req = false;
         bool clear_faults_pulse = g_sh.clear_faults_req;
         g_sh.clear_faults_req = false;
+        bool clear_drive_faults_pulse = g_sh.clear_drive_faults_req;
+        g_sh.clear_drive_faults_req = false;
         bool hm35_start = (!g_read_only) && g_sh.hm35_req;
         g_sh.hm35_req = false;
         double vel_scale = g_sh.vel_scale;
@@ -834,7 +939,10 @@ int main(int argc, char **argv) {
                 torque_trip_permille = 0;
             }
         }
-        if (hm35_start) {
+        if (clear_drive_faults_pulse && !enable_req) {
+            drive_fault_mask = 0;
+        }
+        if (hm35_start && enable_req) {
             hm35_done = 0; hm35_err = 0;
             for (int i = 0; i < g_num_axes; i++) { st[i].hm35_state = 1; st[i].hm35_ticks = 0; }
         }
@@ -857,10 +965,12 @@ int main(int argc, char **argv) {
             if (!st[i].synced && ds.wc_state == EC_WC_COMPLETE) {
                 st[i].cmd_pos = (double)st[i].actual_pos;
                 st[i].goal_pos = (double)st[i].actual_pos;
+                st[i].hold_at_enable_pos = (double)st[i].actual_pos;
                 st[i].cmd_vel = 0.0;
+                st[i].op_latched = false;
                 st[i].synced = true;
             }
-            if (fault_pulse) st[i].fault_reset_ticks = 40;
+            if (fault_pulse && !enable_req) st[i].fault_reset_ticks = 40;
 
             uint16_t sw = st[i].statusword;
             bool is_fault = (sw & 0x0008) != 0;
@@ -875,42 +985,74 @@ int main(int argc, char **argv) {
             uint16_t cw = 0x0000;
             int8_t mode = 8;
 
-            if (g_read_only || ds.wc_state != EC_WC_COMPLETE || estop || ferr_mask != 0 || torque_fault_mask != 0) {
+            if (g_read_only || ds.wc_state != EC_WC_COMPLETE || estop ||
+                ferr_mask != 0 || torque_fault_mask != 0 || drive_fault_mask != 0) {
                 cw = 0x0000;
                 st[i].cmd_pos = (double)st[i].actual_pos;
                 st[i].goal_pos = (double)st[i].actual_pos;
+                st[i].hold_at_enable_pos = (double)st[i].actual_pos;
                 st[i].cmd_vel = 0.0;
                 st[i].hm35_state = 0;
+                st[i].op_latched = false;
                 st[i].torque_over_ticks = 0;
+                st[i].fault_reset_ticks = 0;
             } else if (is_fault) {
                 st[i].cmd_pos = (double)st[i].actual_pos;
                 st[i].goal_pos = (double)st[i].actual_pos;
+                st[i].hold_at_enable_pos = (double)st[i].actual_pos;
                 st[i].cmd_vel = 0.0;
-                if (st[i].fault_reset_ticks > 0) {
-                    cw = (st[i].fault_reset_ticks > 20) ? 0x0080 : 0x0000;
-                    st[i].fault_reset_ticks--;
-                } else if (enable_req && (cycle % 80) < 20) {
-                    cw = 0x0080;
+                st[i].hm35_state = 0;
+                st[i].op_latched = false;
+                bool newly_latched = false;
+                cw = fault_controlword_step(
+                    i, enable_req, &st[i].fault_reset_ticks, &drive_fault_mask, &newly_latched);
+                if (newly_latched) {
+                    fprintf(stderr,
+                            "[robot-revpi] DRIVE FAULT while enabled on J%d: sw=0x%04x err=0x%04x (latched off)\n",
+                            i + 1, (unsigned int)sw, (unsigned int)st[i].error_code);
                 }
             } else if (!enable_req) {
                 st[i].cmd_pos = (double)st[i].actual_pos;
                 st[i].goal_pos = (double)st[i].actual_pos;
+                st[i].hold_at_enable_pos = (double)st[i].actual_pos;
                 st[i].cmd_vel = 0.0;
                 st[i].hm35_state = 0;
+                st[i].op_latched = false;
                 cw = is_op ? 0x0007 : 0x0006;
             } else if (is_sw_dis) {
-                st[i].cmd_pos = (double)st[i].actual_pos; st[i].goal_pos = st[i].cmd_pos; st[i].cmd_vel = 0.0;
+                st[i].cmd_pos = (double)st[i].actual_pos;
+                st[i].goal_pos = st[i].cmd_pos;
+                st[i].hold_at_enable_pos = st[i].cmd_pos;
+                st[i].cmd_vel = 0.0;
+                st[i].op_latched = false;
                 cw = 0x0006;
             } else if (is_ready) {
-                st[i].cmd_pos = (double)st[i].actual_pos; st[i].goal_pos = st[i].cmd_pos; st[i].cmd_vel = 0.0;
+                st[i].cmd_pos = (double)st[i].actual_pos;
+                st[i].goal_pos = st[i].cmd_pos;
+                st[i].hold_at_enable_pos = st[i].cmd_pos;
+                st[i].cmd_vel = 0.0;
+                st[i].op_latched = false;
                 cw = 0x0007;
             } else if (is_sw_on) {
-                st[i].cmd_pos = (double)st[i].actual_pos; st[i].goal_pos = st[i].cmd_pos; st[i].cmd_vel = 0.0;
+                st[i].cmd_pos = (double)st[i].actual_pos;
+                st[i].goal_pos = st[i].cmd_pos;
+                st[i].hold_at_enable_pos = st[i].cmd_pos;
+                st[i].cmd_vel = 0.0;
+                st[i].op_latched = false;
                 cw = 0x000F;
             } else if (is_op) {
+                if (!st[i].op_latched) {
+                    /* Latch exact actual_pos on OP entry: zero clamping, zero slew. */
+                    st[i].hold_at_enable_pos = (double)st[i].actual_pos;
+                    st[i].cmd_pos = st[i].hold_at_enable_pos;
+                    st[i].goal_pos = st[i].hold_at_enable_pos;
+                    st[i].cmd_vel = 0.0;
+                    st[i].op_latched = true;
+                }
                 if (st[i].hm35_state > 0) {
                     st[i].cmd_pos = (double)st[i].actual_pos;
                     st[i].goal_pos = st[i].cmd_pos;
+                    st[i].hold_at_enable_pos = st[i].cmd_pos;
                     st[i].cmd_vel = 0.0;
                     st[i].hm35_ticks++;
                     if (st[i].hm35_state == 1) {
@@ -932,16 +1074,26 @@ int main(int argc, char **argv) {
                     if (st[i].hm35_state > 0) any_hm35 = true;
                 } else {
                     cw = 0x000F;
-                    if (req_valid[i] && i < g_control_axes) {
-                        double clamped = req_rad[i];
-                        if (clamped < g_safe_min_rad[i]) clamped = g_safe_min_rad[i];
-                        if (clamped > g_safe_max_rad[i]) clamped = g_safe_max_rad[i];
-                        st[i].goal_pos = rad_to_counts(i, clamped);
+                    if (!req_valid[i] || i >= g_control_axes) {
+                        /* Zero motion on re-enable: hold exact latched position with zero
+                         * slew and zero clamping even outside [g_safe_min_rad, g_safe_max_rad]. */
+                        st[i].goal_pos = st[i].hold_at_enable_pos;
+                        st[i].cmd_pos = st[i].hold_at_enable_pos;
+                        st[i].cmd_vel = 0.0;
+                    } else {
+                        double cmd_rad = counts_to_rad(i, st[i].cmd_pos);
+                        if ((cmd_rad < g_safe_min_rad[i] && req_rad[i] <= cmd_rad) ||
+                            (cmd_rad > g_safe_max_rad[i] && req_rad[i] >= cmd_rad)) {
+                            st[i].goal_pos = st[i].cmd_pos;
+                        } else {
+                            double safe_rad = clamp_goal_inward_rad(i, cmd_rad, req_rad[i]);
+                            st[i].goal_pos = rad_to_counts(i, safe_rad);
+                        }
+                        double cpr_rad = (MOTOR_CPR * g_gear_ratio[i]) / TWO_PI;
+                        double eff_vel = fmin(g_max_vel_rad_s[i] * vel_scale, max_vel_cap);
+                        double eff_acc = g_max_acc_rad_s2[i] * vel_scale;
+                        slew_axis(&st[i], st[i].goal_pos, eff_vel * cpr_rad, eff_acc * cpr_rad, dt);
                     }
-                    double cpr_rad = (MOTOR_CPR * g_gear_ratio[i]) / TWO_PI;
-                    double eff_vel = fmin(g_max_vel_rad_s[i] * vel_scale, max_vel_cap);
-                    double eff_acc = g_max_acc_rad_s2[i] * vel_scale;
-                    slew_axis(&st[i], st[i].goal_pos, eff_vel * cpr_rad, eff_acc * cpr_rad, dt);
 
                     /* Following-error watchdog */
                     double ferr_rad = fabs(counts_to_rad(i, st[i].cmd_pos - (double)st[i].actual_pos));
@@ -964,19 +1116,24 @@ int main(int argc, char **argv) {
                             i + 1, (int)st[i].actual_torque, max_trq[i], torque_trip_ticks);
                 }
             } else {
+                st[i].op_latched = false;
                 st[i].torque_over_ticks = 0;
             }
             cw_out[i] = cw;
             mode_out[i] = mode;
         }
 
-        if (ferr_mask != 0 || torque_fault_mask != 0) {
+        if (ferr_mask != 0 || torque_fault_mask != 0 || drive_fault_mask != 0) {
+            all_op = false;
             for (int i = 0; i < g_num_axes; i++) {
                 cw_out[i] = 0x0000;
                 st[i].cmd_pos = (double)st[i].actual_pos;
                 st[i].goal_pos = st[i].cmd_pos;
+                st[i].hold_at_enable_pos = st[i].cmd_pos;
                 st[i].cmd_vel = 0.0;
                 st[i].hm35_state = 0;
+                st[i].op_latched = false;
+                st[i].fault_reset_ticks = 0;
             }
         }
         for (int i = 0; i < g_num_axes; i++) {
@@ -991,7 +1148,7 @@ int main(int argc, char **argv) {
         ecrt_domain_queue(domain);
         ecrt_master_send(master);
 
-        if ((cycle & 3) == 0 || ferr_mask != 0 || torque_fault_mask != 0) {
+        if ((cycle & 3) == 0 || ferr_mask != 0 || torque_fault_mask != 0 || drive_fault_mask != 0) {
             unsigned int pub_hm35 = hm35_done;
             if (!any_hm35 && pub_hm35 == 0 && ds.wc_state == EC_WC_COMPLETE) {
                 for (int i = 0; i < g_num_axes; i++)
@@ -999,6 +1156,13 @@ int main(int argc, char **argv) {
             }
             pthread_mutex_lock(&g_sh.lock);
             memcpy(g_sh.snap, st, sizeof(st));
+            for (int i = 0; i < g_num_axes; i++) {
+                g_sh.hold_at_enable[i] = counts_to_rad(i, st[i].hold_at_enable_pos);
+            }
+            if (drive_fault_mask != 0) {
+                g_sh.enable_req = false;
+                for (int i = 0; i < MAX_AXES; i++) g_sh.goal_valid[i] = false;
+            }
             g_sh.cycles = cycle;
             g_sh.wkc = ds.working_counter;
             g_sh.wc_state = (unsigned int)ds.wc_state;
@@ -1011,6 +1175,7 @@ int main(int argc, char **argv) {
             g_sh.hm35_err_mask = hm35_err;
             g_sh.ferr_trip_mask = ferr_mask;
             g_sh.torque_fault_mask = torque_fault_mask;
+            g_sh.drive_fault_mask = drive_fault_mask;
             g_sh.torque_trip_axis = torque_trip_axis;
             g_sh.torque_trip_permille = torque_trip_permille;
             pthread_mutex_unlock(&g_sh.lock);
